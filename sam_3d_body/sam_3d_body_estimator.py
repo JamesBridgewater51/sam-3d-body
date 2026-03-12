@@ -1,5 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
-from typing import Optional, Union
+from typing import List, Optional, Union
 
 import cv2
 
@@ -258,3 +258,199 @@ class SAM3DBodyEstimator:
                 )
 
         return all_out
+
+    @torch.no_grad()
+    def process_video_batch(
+        self,
+        frames_bgr: List[np.ndarray],
+        det_cat_id: int = 0,
+        bbox_thr: float = 0.5,
+        nms_thr: float = 0.3,
+        use_mask: bool = False,
+        inference_type: str = "body",
+        cam_int: Optional[torch.Tensor] = None,
+    ):
+        """Fast batched inference on a chunk of video frames.
+
+        This processes each frame independently for detection (and optionally masks),
+        then flattens all people across the chunk into a single [1, N, ...] batch
+        and slices the outputs back per-frame.
+
+        Notes:
+            - Only body-only inference is supported (inference_type='body').
+            - A single shared camera intrinsic matrix is used for all frames.
+        """
+
+        if inference_type != "body":
+            raise ValueError(
+                "process_video_batch only supports inference_type='body' for batched video inference"
+            )
+
+        if len(frames_bgr) == 0:
+            return []
+
+        height0, width0 = frames_bgr[0].shape[:2]
+        for i, fr in enumerate(frames_bgr):
+            if fr.shape[:2] != (height0, width0):
+                raise ValueError(
+                    f"All frames in a chunk must share resolution; got frame0={(height0, width0)} vs frame{i}={fr.shape[:2]}"
+                )
+
+        # Shared intrinsics for batching: [1, 3, 3]
+        if cam_int is None:
+            cam_int = torch.tensor(
+                [
+                    [
+                        [(height0**2 + width0**2) ** 0.5, 0.0, width0 / 2.0],
+                        [0.0, (height0**2 + width0**2) ** 0.5, height0 / 2.0],
+                        [0.0, 0.0, 1.0],
+                    ]
+                ],
+                dtype=torch.float32,
+            )
+        elif isinstance(cam_int, np.ndarray):
+            cam_int = torch.from_numpy(cam_int)
+        if cam_int.dim() == 2:
+            cam_int = cam_int.unsqueeze(0)
+
+        people_per_frame: List[int] = []
+        frame_boxes: List[np.ndarray] = []
+        frame_masks: List[Optional[np.ndarray]] = []
+        frame_masks_score: List[Optional[np.ndarray]] = []
+        frames_rgb: List[np.ndarray] = []
+
+        # 1) Detection (and optional masks) per frame.
+        for fr_bgr in frames_bgr:
+            h, w = fr_bgr.shape[:2]
+
+            if self.detector is not None:
+                boxes = self.detector.run_human_detection(
+                    fr_bgr,
+                    det_cat_id=det_cat_id,
+                    bbox_thr=bbox_thr,
+                    nms_thr=nms_thr,
+                    default_to_full_image=False,
+                )
+                boxes = boxes.reshape(-1, 4)
+            else:
+                boxes = np.array([0, 0, w, h], dtype=np.float32).reshape(1, 4)
+
+            frame_rgb = cv2.cvtColor(fr_bgr, cv2.COLOR_BGR2RGB)
+
+            masks, masks_score = None, None
+            if use_mask:
+                if self.sam is None:
+                    raise ValueError("use_mask=True requires a human_segmentor (SAM) to be provided")
+                if len(boxes) > 0:
+                    masks, masks_score = self.sam.run_sam(frame_rgb, boxes)
+                    if masks is not None:
+                        masks = masks.reshape(-1, h, w, 1).astype(np.uint8)
+
+            people_per_frame.append(int(len(boxes)))
+            frame_boxes.append(boxes)
+            frame_masks.append(masks)
+            frame_masks_score.append(masks_score)
+            frames_rgb.append(frame_rgb)
+
+        total_people = int(sum(people_per_frame))
+        if total_people == 0:
+            return [[] for _ in frames_bgr]
+
+        # 2) Build [1, N, ...] merged batch.
+        merged = None
+        flat_masks_for_output: List[Optional[np.ndarray]] = []
+
+        for i, (frame_rgb, boxes, masks, masks_score) in enumerate(
+            zip(frames_rgb, frame_boxes, frame_masks, frame_masks_score)
+        ):
+            if len(boxes) == 0:
+                continue
+
+            batch_i = prepare_batch(
+                frame_rgb,
+                self.transform,
+                boxes,
+                masks,
+                masks_score,
+                cam_int=cam_int,
+            )
+
+            if merged is None:
+                merged = batch_i
+            else:
+                for key in [
+                    "img",
+                    "img_size",
+                    "ori_img_size",
+                    "bbox_center",
+                    "bbox_scale",
+                    "bbox",
+                    "affine_trans",
+                    "mask",
+                    "mask_score",
+                    "person_valid",
+                ]:
+                    if key in merged:
+                        merged[key] = torch.cat([merged[key], batch_i[key]], dim=1)
+
+            if masks is None:
+                flat_masks_for_output.extend([None] * len(boxes))
+            else:
+                flat_masks_for_output.extend([masks[j] for j in range(len(boxes))])
+
+        assert merged is not None, "Internal error: merged batch was not constructed"
+
+        # 3) Run model once.
+        merged = recursive_to(merged, "cuda")
+        cam_int_cuda = cam_int.to(merged["img"]).clone()
+        merged["cam_int"] = cam_int_cuda
+        self.model._initialize_batch(merged)
+
+        outputs = self.model.run_inference(
+            frames_rgb[0],
+            merged,
+            inference_type="body",
+            transform_hand=self.transform_hand,
+            thresh_wrist_angle=self.thresh_wrist_angle,
+        )
+        pose_output = outputs
+
+        out = recursive_to(pose_output["mhr"], "cpu")
+        out = recursive_to(out, "numpy")
+
+        # 4) Flatten person outputs.
+        flat_people = []
+        for idx in range(merged["img"].shape[1]):
+            flat_people.append(
+                {
+                    "bbox": merged["bbox"][0, idx].cpu().numpy(),
+                    "focal_length": out["focal_length"][idx],
+                    "pred_keypoints_3d": out["pred_keypoints_3d"][idx],
+                    "pred_keypoints_2d": out["pred_keypoints_2d"][idx],
+                    "pred_vertices": out["pred_vertices"][idx],
+                    "pred_cam_t": out["pred_cam_t"][idx],
+                    "pred_pose_raw": out["pred_pose_raw"][idx],
+                    "global_rot": out["global_rot"][idx],
+                    "body_pose_params": out["body_pose"][idx],
+                    "hand_pose_params": out["hand"][idx],
+                    "scale_params": out["scale"][idx],
+                    "shape_params": out["shape"][idx],
+                    "expr_params": out["face"][idx],
+                    "mask": flat_masks_for_output[idx],
+                    "pred_joint_coords": out["pred_joint_coords"][idx],
+                    "pred_global_rots": out["joint_global_rots"][idx],
+                    "mhr_model_params": out["mhr_model_params"][idx],
+                }
+            )
+
+        # 5) Slice back to per-frame lists.
+        outputs_per_frame: List[List[dict]] = []
+        cursor = 0
+        for k in people_per_frame:
+            if k == 0:
+                outputs_per_frame.append([])
+            else:
+                outputs_per_frame.append(flat_people[cursor : cursor + k])
+                cursor += k
+
+        return outputs_per_frame
